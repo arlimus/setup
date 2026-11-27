@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Commit wrapper for the process-pr-comments skill. The user denies raw
+# Commit wrapper for the process-pr-feedback skill. The user denies raw
 # git add/commit to Claude globally; this script is the one narrow path the
 # skill may use, with guardrails so it can only commit feedback changes.
 #
@@ -10,20 +10,25 @@
 #       it. Then record the PR and a baseline of files that already have
 #       uncommitted changes. Run once before editing anything. Baseline files
 #       can't be committed later.
-#   commit.sh commit [-m BODY] -- FILE...
-#       Stage FILE... and commit them as "🟢 reviewer feedback", together with
-#       whatever the user already staged (their staging is an instruction to
-#       include it).
+#   commit.sh sync
+#       Re-verify the PR recorded by begin and fast-forward the branch to the
+#       PR's head when someone else pushed. Refuses with unpushed commits or
+#       uncommitted changes outside the baseline.
+#   commit.sh commit -t TITLE [-m BODY] -- FILE...
+#       Stage FILE... and commit them as "🟢 review feedback: TITLE", together
+#       with whatever the user already staged (their staging is an
+#       instruction to include it).
+#       TITLE is one line of at most 50 characters.
 #       BODY is optional: at most 3 lines, each at most 72 characters.
 #   commit.sh push
 #       Re-verify the PR recorded by begin, then push the current branch to
 #       its upstream, fast-forward only. Refuses unless every unpushed commit
-#       is a "🟢 reviewer feedback" commit, so it never publishes the user's
+#       is a "🟢 review feedback: " commit, so it never publishes the user's
 #       own unpushed work.
 set -euo pipefail
 
-TITLE="🟢 reviewer feedback"
-TRAILER=""
+PREFIX="🟢 review feedback: "
+MAX_TITLE_LEN=50
 MAX_BODY_LINES=3
 MAX_LINE_LEN=72
 
@@ -31,8 +36,8 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || die "not inside a git repository."
 GIT_DIR="$(git rev-parse --absolute-git-dir)"
-BASELINE="$GIT_DIR/process-pr-comments.baseline"
-PR_STATE="$GIT_DIR/process-pr-comments.pr"
+BASELINE="$GIT_DIR/process-pr-feedback.baseline"
+PR_STATE="$GIT_DIR/process-pr-feedback.pr"
 
 # dirty_paths prints every path with staged, unstaged, or untracked changes.
 dirty_paths() {
@@ -138,9 +143,10 @@ require_recorded_pr() {
 }
 
 cmd_commit() {
-  local body=""
+  local title="" body=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      -t) [[ $# -ge 2 ]] || die "-t needs a value."; title="$2"; shift 2 ;;
       -m) [[ $# -ge 2 ]] || die "-m needs a value."; body="$2"; shift 2 ;;
       --) shift; break ;;
       *) die "unexpected argument '$1' (files go after --)." ;;
@@ -153,6 +159,12 @@ cmd_commit() {
   local branch pr
   require_branch "commit to"
   require_recorded_pr
+
+  # message title: the script adds the prefix
+  [[ -n "${title//[[:space:]]/}" ]] || die "no title. Pass -t with a short summary of the fix."
+  [[ "$title" != *$'\n'* ]] || die "title must be a single line."
+  [[ ${#title} -le $MAX_TITLE_LEN ]] || die "title is ${#title} chars; max is $MAX_TITLE_LEN."
+  [[ "$title" != "$PREFIX"* && "$title" != 🟢* ]] || die "pass the title without the '$PREFIX' prefix; the script adds it."
 
   # message body
   if [[ -n "$body" ]]; then
@@ -180,12 +192,35 @@ cmd_commit() {
   local msg; msg="$(mktemp)"
   # expanded now: `msg` is local and gone by the time the EXIT trap runs under `set -u`
   trap "rm -f '$msg'" EXIT
-  { echo "$TITLE"; [[ -n "$body" ]] && printf '\n%s\n' "$body"; printf '\n%s\n' "$TRAILER"; } > "$msg"
+  { printf '%s%s\n' "$PREFIX" "$title"; [[ -z "$body" ]] || printf '\n%s\n' "$body"; } > "$msg"
 
   cd "$ROOT"
   git add -- "${files[@]}"
   git commit --quiet -F "$msg"
   git log -1 --stat --format='committed %h on '"$branch"'%n%n%B'
+}
+
+cmd_sync() {
+  [[ $# -eq 0 ]] || die "sync takes no arguments."
+  local branch pr remote merge upstream pr_head tip ahead behind stray
+  require_branch "sync"
+  require_recorded_pr
+  require_upstream
+  verify_pr "$pr"
+  git fetch --quiet "$remote" "$merge" || die "could not fetch '$upstream'."
+  tip="$(git rev-parse --verify --quiet "refs/remotes/$upstream")" || die "no remote-tracking ref for '$upstream'."
+  [[ "$tip" == "$pr_head" ]] || die "'$upstream' is at ${tip:0:8}, but PR #$pr's head is ${pr_head:0:8}. GitHub may lag a fresh push; retry in a moment."
+  ahead="$(git rev-list --count "$tip..HEAD")"
+  behind="$(git rev-list --count "HEAD..$tip")"
+  [[ "$behind" -gt 0 ]] || { echo "'$branch' is up to date with PR #$pr."; return 0; }
+  [[ "$ahead" -eq 0 ]] || die "'$branch' and '$upstream' have diverged ($ahead local, $behind remote commit(s)); integrate them yourself."
+  stray="$(cd "$ROOT" && dirty_paths | grep -vxF -f "$BASELINE" || true)"
+  [[ -z "$stray" ]] || die "uncommitted changes outside the baseline; commit or drop them first:
+$(sed 's/^/  /' <<< "$stray")"
+  # ff-only never rewrites history, and git refuses if it would touch a dirty file
+  git merge --quiet --ff-only "$tip" || die "fast-forward failed; integrate '$upstream' yourself."
+  echo "fast-forwarded '$branch' by $behind commit(s) to ${tip:0:8} (PR #$pr):"
+  git log --format='  %h %an: %s' "HEAD~$behind..HEAD"
 }
 
 cmd_push() {
@@ -201,9 +236,9 @@ cmd_push() {
   while IFS= read -r c; do commits+=("$c"); done < <(git rev-list --reverse "refs/remotes/$upstream..HEAD")
   [[ ${#commits[@]} -gt 0 ]] || die "nothing to push; '$branch' matches '$upstream'."
   for c in "${commits[@]}"; do
-    [[ "$(git log -1 --format=%s "$c")" == "$TITLE" ]] || foreign+=("  $(git log -1 --format='%h %s' "$c")")
+    [[ "$(git log -1 --format=%s "$c")" == "$PREFIX"* ]] || foreign+=("  $(git log -1 --format='%h %s' "$c")")
   done
-  [[ ${#foreign[@]} -eq 0 ]] || die "unpushed commits that aren't reviewer feedback; push them yourself:
+  [[ ${#foreign[@]} -eq 0 ]] || die "unpushed commits that aren't review feedback; push them yourself:
 $(printf '%s\n' "${foreign[@]}")"
 
   # explicit refspec (ignores push.default); no force, so a moved remote is rejected
@@ -214,7 +249,8 @@ $(printf '%s\n' "${foreign[@]}")"
 
 case "${1:-}" in
   begin) shift; cmd_begin "$@" ;;
+  sync) shift; cmd_sync "$@" ;;
   commit) shift; cmd_commit "$@" ;;
   push) shift; cmd_push "$@" ;;
-  *) die "usage: commit.sh begin PR | commit.sh commit [-m BODY] -- FILE... | commit.sh push" ;;
+  *) die "usage: commit.sh begin PR | commit.sh sync | commit.sh commit -t TITLE [-m BODY] -- FILE... | commit.sh push" ;;
 esac

@@ -469,7 +469,9 @@ export const installDevEnv = (name, email) => {
     print.ok(`claude skill: ${name}`)
   }
   installClaudeSkill('youtube-summary')
-  installClaudeSkill('process-pr-comments')
+  installClaudeSkill('process-pr-feedback')
+  // renamed to process-pr-feedback; drop the stale copy from older installs
+  shell.rm('-rf', path.join(claudeSkillsDir, 'process-pr-comments'))
 
   // Permissions the skills need (read its cache, save summaries, and run each
   // fetch.sh with any argument — the literal-string match would only cover one
@@ -479,7 +481,8 @@ export const installDevEnv = (name, email) => {
     `Read(${home}/.cache/claude-youtube-summary/**)`,
     `Write(${home}/.cache/youtube-summaries/**)`,
     `Bash(${home}/.claude/skills/youtube-summary/fetch.sh:*)`,
-    `Bash(${home}/.claude/skills/process-pr-comments/fetch.sh:*)`,
+    `Bash(${home}/.claude/skills/process-pr-feedback/fetch.sh:*)`,
+    `Bash(${home}/.claude/skills/process-pr-feedback/watch.sh:*)`,
   ])
 
   ensureJson(path.join(os.homedir(), '.config/Code - OSS/User/settings.json'),
