@@ -1,14 +1,16 @@
-# Browser tier: capped. Above MemoryHigh the browser is reclaimed into zram
-# first; at MemoryMax the kernel OOM-kills inside this slice only, picking a
-# tab (Firefox gives content processes oom_score_adj 133-200). systemd-oomd
-# never picks it: it can't grow past its cap, and killing it kills everything.
+# Browser tier: capped. At MemoryMax the kernel OOM-kills inside this slice
+# only, picking a tab (Firefox gives content processes oom_score_adj 133-200).
+# No MemoryHigh: with swap capped, throttling above it can't reclaim anything
+# and the whole browser hangs in D state without ever reaching MemoryMax.
+# Killing a tab beats freezing the browser.
+# systemd-oomd never picks it: it can't grow past its cap, and killing it
+# kills everything.
 # Swap stays small (% of RAM) so the browser is never the biggest swap user:
 # the system-wide swap kill ignores "omit" and would take all of Firefox.
 [Unit]
 Description=oomrun browser tier (killed first, tab by tab)
 
 [Slice]
-MemoryHigh=20%
 MemoryMax=25%
 MemorySwapMax=5%
 ManagedOOMPreference=omit
